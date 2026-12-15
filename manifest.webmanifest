@@ -1,0 +1,33 @@
+{
+  "name": "SLAP v0.9 — Almanaque Solar-Lunar e Iluminancia",
+  "short_name": "SLAP",
+  "description": "Almanaque solar-lunar, iluminancia natural y niveles de noche (EA / OTAN) con planificación de ruta de vuelo 100 % offline.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0d1424",
+  "theme_color": "#0d1424",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
