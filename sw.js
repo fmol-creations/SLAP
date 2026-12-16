@@ -1,5 +1,5 @@
-/* SLAP v1.0 Offline-First Service Worker (GitHub Pages / HTTPS PWA) */
-const CACHE_NAME = "slap-pwa-v1.0-05c49087";
+/* SLAP v1.1 Offline-First Service Worker (GitHub Pages / HTTPS PWA) */
+const CACHE_NAME = "slap-pwa-v1.1-db2a2838";
 const ASSETS = [
   './',
   './index.html',
