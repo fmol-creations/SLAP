@@ -818,7 +818,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
           <label for="in-lon" data-i18n="lbl_lon">Lon:</label>
           <input type="text" id="in-lon" class="w-lon"/>
         </div>
-        <div class="field" data-tip="Elevación del terreno sobre el nivel del mar en pies MSL (ft). Con 'Auto' consulta Copernicus DEM (elevación + horizonte 5°) si hay conexión y lo guarda en caché local.">
+        <div class="field" data-tip="Elevación del terreno sobre el nivel del mar en pies MSL (ft). Con 'Auto' consulta DEM online (elevación + horizonte 5° AWS Terrarium) si hay conexión y lo guarda en caché local.">
           <label for="in-elev" data-i18n="lbl_elev">Elev (ft):</label>
           <input type="text" id="in-elev" class="w-elev"/>
           <label class="chk-label"><input type="checkbox" id="in-auto-elev" checked/> <span data-i18n="lbl_auto">Auto</span></label>
@@ -975,7 +975,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     <div class="instant-grid">
       <div class="instant-left">
         <div class="card">
-          <div class="card-title"><span data-i18n="card_geom">Geometría Topocéntrica y Sombras</span><button type="button" class="tip-q" data-tip="Altitud aparente (con refracción atmosférica), altitud geométrica, azimut verdadero (°T), distancia y sombra proyectada. Si el relieve 5° oculta el astro se indica explícitamente.">?</button></div>
+          <div class="card-title"><span data-i18n="card_geom">Geometría Topocéntrica y Sombras</span><button type="button" class="tip-q" data-tip="Altitud aparente (con refracción atmosférica), altitud geométrica, azimut magnético (°M / °T), distancia y sombra proyectada. Si el relieve 5° oculta el astro se indica explícitamente.">?</button></div>
           <div class="tbl-wrap"><table class="data-tbl">
             <thead><tr><th data-i18n="col_body">Astro</th><th class="r" data-i18n="col_alt_app">Alt. apar.</th><th class="r" data-i18n="col_alt_geo">Alt. geom.</th><th class="r" data-i18n="col_az">Azimut</th><th class="r" data-i18n="col_dist">Distancia</th><th class="r" data-i18n="col_shadow">Sombra</th></tr></thead>
             <tbody id="tbody-pos"></tbody>
@@ -2216,15 +2216,29 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     return p11 * Math.exp(-(h - 11000.0) / 6341.62);
   }
 
-  // Bennett refraction; below -5/6 deg there is none, as in REFR of Circular 171
+  // Bennett refraction with smooth raised-cosine taper from -5/6 deg to -4.5 deg (no jump at sunset)
   function apparentAltitudeDeg(geoAltDeg, pressureMbar) {
-    if (geoAltDeg < -5.0 / 6.0) return geoAltDeg;
-    return geoAltDeg + 1.0 / tanD(geoAltDeg + 7.31 / (geoAltDeg + 4.4)) / 60.0 * (pressureMbar / 1010.0);
+    const edge = -5.0 / 6.0, lo = -4.5;
+    if (geoAltDeg <= lo) return geoAltDeg;
+    const scale = pressureMbar / 1010.0;
+    if (geoAltDeg < edge) {
+      const rEdge = 1.0 / tanD(edge + 7.31 / (edge + 4.4)) / 60.0;
+      const t = (geoAltDeg - lo) / (edge - lo);
+      return geoAltDeg + rEdge * scale * 0.5 * (1.0 - Math.cos(Math.PI * t));
+    }
+    return geoAltDeg + 1.0 / tanD(geoAltDeg + 7.31 / (geoAltDeg + 4.4)) / 60.0 * scale;
   }
 
-  // Refraction used for the light: verbatim REFR subroutine of Circular 171
+  // Circular 171 REFR refraction with smooth raised-cosine taper below -5/6 deg (no 31% cliff at sunset)
   function c171RefractedAltDeg(geoAltDeg) {
-    return geoAltDeg < -5.0 / 6.0 ? geoAltDeg : geoAltDeg + 1.0 / tanD(geoAltDeg + 8.6 / (geoAltDeg + 4.42)) / 60.0;
+    const edge = -5.0 / 6.0, lo = -4.5;
+    if (geoAltDeg <= lo) return geoAltDeg;
+    if (geoAltDeg < edge) {
+      const rEdge = 1.0 / tanD(edge + 8.6 / (edge + 4.42)) / 60.0;
+      const t = (geoAltDeg - lo) / (edge - lo);
+      return geoAltDeg + rEdge * 0.5 * (1.0 - Math.cos(Math.PI * t));
+    }
+    return geoAltDeg + 1.0 / tanD(geoAltDeg + 8.6 / (geoAltDeg + 4.42)) / 60.0;
   }
 
   // --- Terrain Horizon Mask (5° step, 72 azimuths, Earth curvature + refraction) ---
@@ -3388,6 +3402,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
 
     // Evaluate explicit NavLog waypoint nodes (Origin, each intermediate WP/IP/LZ + hold, Destination)
     const navlogWps = [];
+    let origHor = null, destHor = null;
     let cumT = 0, cumD = 0;
     for (let i = 0; i < nodes.length; i++) {
       const nd = nodes[i];
@@ -3407,6 +3422,8 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
       const hazeN = origHaze + fN * (destHaze - origHaze);
       const etoMs = etdUtcMs + fN * durMin * 60000.0;
       const gndN = groundAt(nd.lat, nd.lon, nd.elev_m || 0);
+      if (i === 0) origHor = gndN.profile;
+      if (i === nodes.length - 1) destHor = gndN.profile;
       if (!nd.elev_m) nd.elev_m = gndN.elev_m;  // no elevation given: terrain elevation
       const stN = computeInstant({ lat: nd.lat, lon: nd.lon, elev_m: gndN.elev_m, name: nd.name || '' }, etoMs, { sky_condition: skyN, haze_tau: hazeN, horizon_profile: gndN.profile, horizon_dip_deg: dipDeg });
       const gaN = assessNvgGlare(stN, refTrk, { ignore_terrain: true });
@@ -3428,8 +3445,8 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     }
 
     const utcTz = resolveTz('UTC');
-    const origAlm = computeNightAlmanac(orig, etdUtcMs, utcTz);
-    const destAlm = computeNightAlmanac(dest, etaUtcMs, utcTz);
+    const origAlm = computeNightAlmanac({ ...orig, elev_m: nodes[0].elev_m }, etdUtcMs, utcTz, origHor ? { horizon_profile: origHor } : {});
+    const destAlm = computeNightAlmanac({ ...dest, elev_m: nodes[nodes.length - 1].elev_m }, etaUtcMs, utcTz, destHor ? { horizon_profile: destHor } : {});
     const moonMaskedMin = curve.reduce((s, c, i) => s + (i < curve.length - 1 && c.state.moon_masked ? curve[i + 1].elapsed_minutes - c.elapsed_minutes : 0), 0);
 
     return {
@@ -3683,14 +3700,13 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const threshLux = opts.threshold_lux || DEFAULT_NVG_THRESH_LUX;
     const numDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
     const WD_ES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
-    const days = [];
-    for (let d = 1; d <= numDays; d++) {
-      const wdIdx = new Date(Date.UTC(year, month - 1, d)).getUTCDay();
+    const buildDay = (yy, mm, dd) => {
+      const wdIdx = new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay();
       const wd = WD_ES[wdIdx];
-      const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const dateStr = `${yy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
       const cells = [];
       for (let h = 0; h < 24; h++) {
-        const utcMs = tzWallToUtcMs(year, month, d, h, 30, 0, tzObj);
+        const utcMs = tzWallToUtcMs(yy, mm, dd, h, 30, 0, tzObj);
         const st = computeInstant(obs, utcMs, { sky_condition: sky, haze_tau: hazeTau, horizon_profile: horProf, min_horizon_deg: minHor });
         const sGeo = st.sun.altitude_geometric_deg;
         const nl = classifyNightLevel(st.illuminance.total_lux, scaleKey);
@@ -3706,9 +3722,13 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
         });
       }
       const ev = cells[22];
-      days.push({ day: d, dateStr, weekday_idx: wdIdx, weekday_es: wd, moon_pct: ev.moon_pct, moon_phase_deg: ev.moon_phase_deg, cells });
-    }
-    return { year, month, tzLabel: tzObj.label, sky_condition: sky, haze_tau: hazeTau, night_scale: scaleKey, threshold_lux: threshLux, days };
+      return { day: dd, dateStr, weekday_idx: wdIdx, weekday_es: wd, moon_pct: ev.moon_pct, moon_phase_deg: ev.moon_phase_deg, cells };
+    };
+    const days = [];
+    for (let d = 1; d <= numDays; d++) days.push(buildDay(year, month, d));
+    const [ny, nm, nd] = addCalendarDays(year, month, numDays, 1);
+    const next_day = buildDay(ny, nm, nd);
+    return { year, month, tzLabel: tzObj.label, sky_condition: sky, haze_tau: hazeTau, horizon_profile: horProf, min_horizon_deg: minHor, night_scale: scaleKey, threshold_lux: threshLux, days, next_day };
   }
 
   function formatLatDdm(latDeg, decimals) {
@@ -5923,7 +5943,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const nNav = (r.navlog_waypoints || []).length;
     for (let i = 0; i < nNav;) {
       if (i) y = page();
-      const n = Math.min(nNav - i, Math.floor((A5_BOT - y - 31) / 17.5));
+      const n = Math.min(nNav - i, Math.max(1, Math.floor((A5_BOT - y - 31) / 17.5)));
       y = drawNavlogBox(doc, ml, y, cw, r, lang, { wide: false, from: i, n, rowH: 17.5, fs: 6.3 });
       i += n;
     }
@@ -5940,9 +5960,15 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
       { label: T('Astro', 'Body', 'Astre'), w: 0.17 }, { label: T('Nivel', 'Level', 'Niveau'), w: 0.13, align: 'center' }, { label: 'UTC', w: 0.24, align: 'center', mono: true }, { label: 'NM', w: 0.18, align: 'center', mono: true }, { label: 'Alt', w: 0.11, align: 'right', mono: true }, { label: T('Marcación', 'Rel. brg', 'Gisement'), w: 0.17, align: 'right', mono: true }
     ], gRows, { hdrH: 12.8, rowH: 12.8, fontSize: 6.5, lang });
     y += gH + 5;
-    drawBox(doc, ml, y, cw, 56, `${T('Crepúsculos, Sol y Luna', 'Twilights, Sun & Moon', 'Crépuscules, Soleil et Lune')} — ${routeNights(r, lang)} (UTC)`);
+    const utcTz = E.resolveTz('UTC');
+    const a5ReliefLines = [[T('Origen', 'Origin', 'Origine'), r.origin_almanac], [T('Destino', 'Dest.', 'Dest.'), r.destination_almanac]]
+      .map(([role, alm]) => { const ln = alm ? E.reliefLine(alm, utcTz, lang) : ''; return ln ? `${role} · ${ln}` : ''; })
+      .filter(Boolean);
+    const ephBoxH = 56 + a5ReliefLines.length * 9;
+    drawBox(doc, ml, y, cw, ephBoxH, `${T('Crepúsculos, Sol y Luna', 'Twilights, Sun & Moon', 'Crépuscules, Soleil et Lune')} — ${routeNights(r, lang)} (UTC)`);
     drawTable(doc, ml + 4, y + 16, cw - 8, routeEphemCols(T, 0.19), routeEphemRows(r, T, false), { hdrH: 12, rowH: 12.5, fontSize: 5.9, lang });
-    y += 61;
+    a5ReliefLines.forEach((ln, idx) => doc.text(clipText(ln, cw - 10, 5.5, 'F1'), ml + 5, y + 58 + idx * 9, 5.5, 'F1', '#0f766e'));
+    y += ephBoxH + 5;
     const mid = states[Math.floor(states.length / 2)];
     drawBox(doc, ml, y, cw, 66, `${T('Tiempo por nivel', 'Time per level', 'Temps par niveau')} (${spec.short_tag})`, [{ text: `${phTxt(mid.moon_phase_name)} ${(mid.moon_illuminated_fraction * 100).toFixed(0)}% · ${signed(states[0].moon.altitude_deg, 0)}° -> ${signed(states[states.length - 1].moon.altitude_deg, 0)}°`, color: '#7c3aed' }]);
     drawLevelMinutes(doc, ml + 8, y + 25, r.level_durations_min, lang);
@@ -5963,7 +5989,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const steps = stepRows(r, r.table_samples, lang, null);
     for (let i = 0; i < steps.length;) {
       y = page();
-      const n = Math.min(steps.length - i, Math.floor((A5_BOT - y - 30) / 12.4)), h = 30 + n * 12.4;
+      const n = Math.min(steps.length - i, Math.max(1, Math.floor((A5_BOT - y - 30) / 12.4))), h = 30 + n * 12.4;
       drawBox(doc, ml, y, cw, h, T('Paso a paso (TRK °M · D estribor, I babor)', 'Step by step (TRK °M · R starboard, L port)', 'Pas à pas (TRK °M · D tribord, G bâbord)'));
       drawTable(doc, ml + 4, y + 16, cw - 8, [
         { label: 'UTC', w: 0.125, mono: true }, { label: 'NM', w: 0.070, align: 'right', mono: true }, { label: 'TRK', w: 0.070, align: 'center', mono: true }, { label: T('Posición (DDM)', 'Position (DDM)', 'Position (DDM)'), w: 0.220, align: 'center', mono: true },
@@ -6030,9 +6056,14 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     if (glareInfo) y = drawBanner(doc, ML, y, CW, glareInfo.text, glareInfo.severity, false);
 
     // Row 2: Full Unified Ephemeris (incl. Goggle-Off Civ AM & Goggle-On Civ PM!) (1.3) + Lunar Phase
-    const gap = 6.0, ephW = CW * 0.74, moonW = CW - ephW - gap, row2H = 64;
+    const utcTz = E.resolveTz('UTC');
+    const a4ReliefLines = [[T('Origen', 'Origin', 'Origine'), r.origin_almanac], [T('Destino', 'Dest.', 'Dest.'), r.destination_almanac]]
+      .map(([role, alm]) => { const ln = alm ? E.reliefLine(alm, utcTz, lang) : ''; return ln ? `${role} · ${ln}` : ''; })
+      .filter(Boolean);
+    const gap = 6.0, ephW = CW * 0.74, moonW = CW - ephW - gap, row2H = 64 + a4ReliefLines.length * 9.5;
     drawBox(doc, ML, y, ephW, row2H, `${T('Orto, Ocaso y Crepúsculos (BMNT / Goggle-Off / Goggle-On / EENT)', 'Rise, Set & Twilights (BMNT / Goggle-Off / Goggle-On / EENT)', 'Lever, Coucher et Crépuscules (BMNT / JVN Off / On / EENT)')} — ${routeNights(r, lang)} (UTC)`);
     drawTable(doc, ML + 5, y + 16, ephW - 10, routeEphemCols(T, 0.256), routeEphemRows(r, T, true), { hdrH: 13, rowH: 14.2, fontSize: 5.7, lang });
+    a4ReliefLines.forEach((ln, idx) => doc.text(clipText(ln, ephW - 12, 5.5, 'F1'), ML + 6, y + 66 + idx * 9.5, 5.5, 'F1', '#0f766e'));
 
     const mx = ML + ephW + gap;
     drawBox(doc, mx, y, moonW, row2H, T('Fase Lunar', 'Lunar Phase', 'Phase Lunaire'));
@@ -6087,7 +6118,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const nNav = (r.navlog_waypoints || []).length;
     y = page2();
     for (let i = 0; i < nNav;) {
-      const n = nNav <= 12 ? nNav : Math.min(nNav - i, Math.floor((A4_H - 41 - y - 31) / 12.8));
+      const n = nNav <= 12 ? nNav : Math.min(nNav - i, Math.max(1, Math.floor((A4_H - 41 - y - 31) / 12.8)));
       y = drawNavlogBox(doc, ML, y, CW, r, lang, { wide: true, from: i, n, rowH: 12.8, fs: 5.9 }) + 1;
       i += n;
       if (nNav > 12) y = page2();
@@ -6178,20 +6209,28 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     doc.text(`${T('Escala', 'Scale', 'Échelle')}: ${spec.label} · ${T('Umbral', 'Thresh.', 'Seuil')}: ${(mat.threshold_lux * 1000).toFixed(2)} mlx`, ML + CW - 7, y + 10.5, 6.1, 'F1', '#475569', 'right');
     y += legH + 5;
 
-    // Precompute next month day 1 for overnight 00-07h on final row
+    // Precompute next month day 1 (preserving terrain horizon) and D / D+1 Goggle-On / Goggle-Off markers
     const nDays = mat.days.length;
-    let spillCells = null;
+    let spillCells = null, dayMarkers = null;
     if (nightOnly && nDays) {
       const [ny, nm, nd] = E.addCalendarDays(mat.year, mat.month, mat.days[nDays - 1].day, 1);
-      spillCells = {};
-      for (let h = 0; h < 8; h++) {
-        const utcMs = E.tzWallToUtcMs(ny, nm, nd, h, 30, 0, tz);
-        const st = E.computeInstant(obs, utcMs, { sky_condition: mat.sky_condition, haze_tau: mat.haze_tau || 0 });
-        const nl = E.classifyNightLevel(st.illuminance.total_lux, spec.key);
-        const isDay = st.sun.altitude_geometric_deg >= -0.8333;
-        const isTwi = !isDay && (st.sun.altitude_geometric_deg >= -6.0 || nl.level === null);
-        spillCells[h] = { code: isDay ? 'DÍA' : (isTwi ? 'CREP' : nl.code), is_dark: st.illuminance.total_lux < mat.threshold_lux };
+      if (mat.next_day && mat.next_day.cells) {
+        spillCells = mat.next_day.cells;
+      } else {
+        const horProf = mat.horizon_profile !== undefined ? mat.horizon_profile : (ctx.horizonProfile || null);
+        const minHor = mat.min_horizon_deg != null ? mat.min_horizon_deg : (ctx.minHorizonDeg || 0);
+        spillCells = {};
+        for (let h = 0; h < 8; h++) {
+          const utcMs = E.tzWallToUtcMs(ny, nm, nd, h, 30, 0, tz);
+          const st = E.computeInstant(obs, utcMs, { sky_condition: mat.sky_condition, haze_tau: mat.haze_tau || 0, horizon_profile: horProf, min_horizon_deg: minHor });
+          const nl = E.classifyNightLevel(st.illuminance.total_lux, spec.key);
+          const isDay = st.sun.altitude_geometric_deg >= -0.8333;
+          const isTwi = !isDay && (st.sun.altitude_geometric_deg >= -6.0 || nl.level === null);
+          spillCells[h] = { code: isDay ? 'DÍA' : (isTwi ? 'CREP' : nl.code), is_dark: st.illuminance.total_lux < mat.threshold_lux };
+        }
       }
+      dayMarkers = mat.days.map(dr => E.extractNvgMarkers(E.computeDailyAlmanac(obs, mat.year, mat.month, dr.day, tz)));
+      dayMarkers.push(E.extractNvgMarkers(E.computeDailyAlmanac(obs, ny, nm, nd, tz)));
     }
 
     // Matrix Grid Geometry
@@ -6222,16 +6261,13 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
       if (dIdx % 2 === 1) doc.rect(ML + 0.5, ry, dayColW + moonColW + gogColW, rowH, '#f8fafc');
       doc.line(ML, ry + rowH, ML + CW, ry + rowH, '#e2e8f0', 0.35);
 
-      const wdLbl = wdArr[(dRow.weekday_idx + 1) % 7] || dRow.weekday_es;
+      const wdLbl = wdArr[dRow.weekday_idx] || dRow.weekday_es;
       doc.text(`${String(dRow.day).padStart(2, '0')} ${wdLbl}`, ML + 4, ry + rowH * 0.72, 6.2, 'F4', '#0f172a');
       doc.text(`${Math.round(dRow.moon_pct)}%`, ML + dayColW + moonColW - 4, ry + rowH * 0.72, 6.1, 'F3', '#4338ca', 'right');
 
-      if (nightOnly) {
-        // Quick civil twilight (-6 deg) crossing from hourly cells
-        const almD = E.computeDailyAlmanac(obs, mat.year, mat.month, dRow.day, tz);
-        const mkD = E.extractNvgMarkers(almD);
-        const gOn = mkD.goggleOnMs ? E.formatTzHM(mkD.goggleOnMs, tz) : '-';
-        const gOff = mkD.goggleOffMs ? E.formatTzHM(mkD.goggleOffMs, tz) : '-';
+      if (nightOnly && dayMarkers) {
+        const gOn = dayMarkers[dIdx].goggleOnMs ? E.formatTzHM(dayMarkers[dIdx].goggleOnMs, tz) : '-';
+        const gOff = dayMarkers[dIdx + 1].goggleOffMs ? E.formatTzHM(dayMarkers[dIdx + 1].goggleOffMs, tz) : '-';
         doc.text(`${gOn}/${gOff}`, ML + dayColW + moonColW + gogColW / 2, ry + rowH * 0.72, 5.7, 'F3', '#334155', 'center');
       }
 
@@ -8534,22 +8570,26 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const hours = nightOnly ? HOURS_NIGHT : HOURS_FULL;
     let matchDays = 0, bestDay = null, bestHits = 0;
 
-    // Precompute next month day 1 for seamless overnight 00-07h on the final row of the month
+    // Use precomputed next month day 1 for seamless overnight 00-07h on the final row of the month
     let spillDay = null;
     if (nightOnly && mat.days.length) {
-      const last = mat.days[mat.days.length - 1];
-      const [ny, nm, nd] = E.addCalendarDays(mat.year, mat.month, last.day, 1);
-      const spillDateStr = `${ny}-${String(nm).padStart(2,'0')}-${String(nd).padStart(2,'0')}`;
-      const spillCells = {};
-      for (let h = 0; h < 8; h++) {
-        const utcMs = E.tzWallToUtcMs(ny, nm, nd, h, 30, 0, S.tz);
-        const st = E.computeInstant(obs, utcMs, { sky_condition: S.sky, haze_tau: S.hazeTau, horizon_profile: S.horizonProfile, min_horizon_deg: S.minHorizonDeg });
-        const nl = E.classifyNightLevel(st.illuminance.total_lux, S.scaleKey);
-        const effSun = st.sun.altitude_geometric_deg;
-        const code = effSun >= -0.8333 ? 'DÍA' : ((effSun >= -6.0 || nl.level === null) ? 'CREP' : nl.code);
-        spillCells[h] = { hour: h, code, total_lux: st.illuminance.total_lux, sun_alt: st.sun.altitude_deg, moon_alt: st.moon.altitude_deg, moon_pct: st.moon_illuminated_fraction * 100, is_dark: st.illuminance.total_lux < S.threshLux };
+      if (mat.next_day && mat.next_day.cells) {
+        spillDay = mat.next_day;
+      } else {
+        const last = mat.days[mat.days.length - 1];
+        const [ny, nm, nd] = E.addCalendarDays(mat.year, mat.month, last.day, 1);
+        const spillDateStr = `${ny}-${String(nm).padStart(2,'0')}-${String(nd).padStart(2,'0')}`;
+        const spillCells = {};
+        for (let h = 0; h < 8; h++) {
+          const utcMs = E.tzWallToUtcMs(ny, nm, nd, h, 30, 0, S.tz);
+          const st = E.computeInstant(obs, utcMs, { sky_condition: S.sky, haze_tau: S.hazeTau, horizon_profile: S.horizonProfile, min_horizon_deg: S.minHorizonDeg });
+          const nl = E.classifyNightLevel(st.illuminance.total_lux, S.scaleKey);
+          const effSun = st.sun.altitude_geometric_deg;
+          const code = effSun >= -0.8333 ? 'DÍA' : ((effSun >= -6.0 || nl.level === null) ? 'CREP' : nl.code);
+          spillCells[h] = { hour: h, code, total_lux: st.illuminance.total_lux, sun_alt: st.sun.altitude_deg, moon_alt: st.moon.altitude_deg, moon_pct: st.moon_illuminated_fraction * 100, is_dark: st.illuminance.total_lux < S.threshLux };
+        }
+        spillDay = { dateStr: spillDateStr, cells: spillCells };
       }
-      spillDay = { dateStr: spillDateStr, cells: spillCells };
     }
 
     const headCols = hours.map(h => `<th>${String(h).padStart(2, '0')}</th>`).join('');
@@ -8626,21 +8666,22 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
 
   function renderAlmanacTab() {
     const a = S.almanac;
+    const night = S.night || a;
     const loc = a.observer.name ? (a.observer.name + ' · ') : '';
-    $('alm-header').textContent = `${loc}${a.observer.lat.toFixed(4)}°, ${a.observer.lon.toFixed(4)}° (${fmtFt(a.observer.elev_m)})  |  ${a.dateStr} (${S.tz.label})  |  ${fmtDur(a.daylight_duration_minutes)}`;
+    $('alm-header').textContent = `${loc}${a.observer.lat.toFixed(4)}°, ${a.observer.lon.toFixed(4)}° (${fmtFt(a.observer.elev_m)})  |  ${E.almanacDateLabel(night, S.lang)} (${S.tz.label})  |  ${fmtDur(a.daylight_duration_minutes)}`;
     const tagMap = { 'Begin Nautical Twilight': ' (BMNT)', 'End Nautical Twilight': ' (EENT)' };
-    $('tbody-sun-ev').innerHTML = a.sun_events.map(ev =>
-      `<tr><td class="txt">${C.esc(phenLabel(ev.phenomenon, false) + (tagMap[ev.phenomenon] || ''))}</td><td class="c">${E.formatTzHM(ev.utcMs, S.tz, true)}</td><td class="r">${E.eventAzText(a, ev)}</td><td class="r">${ev.altitude_deg.toFixed(2)}°</td></tr>`
+    $('tbody-sun-ev').innerHTML = night.sun_events.map(ev =>
+      `<tr><td class="txt">${C.esc(phenLabel(ev.phenomenon, false) + (tagMap[ev.phenomenon] || ''))}</td><td class="c">${E.nightDate(night, ev.utcMs, S.tz)}${E.formatTzHM(ev.utcMs, S.tz, true)}</td><td class="r">${E.eventAzText(night, ev)}</td><td class="r">${ev.altitude_deg.toFixed(2)}°</td></tr>`
     ).join('') || '<tr><td colspan="4" class="txt">—</td></tr>';
 
-    $('tbody-moon-ev').innerHTML = a.moon_events.map(ev =>
-      `<tr><td class="txt">${C.esc(phenLabel(ev.phenomenon, true))}</td><td class="c">${E.formatTzHM(ev.utcMs, S.tz, true)}</td><td class="r">${E.eventAzText(a, ev)}</td><td class="r">${ev.altitude_deg.toFixed(2)}°</td></tr>`
+    $('tbody-moon-ev').innerHTML = night.moon_events.map(ev =>
+      `<tr><td class="txt">${C.esc(phenLabel(ev.phenomenon, true))}</td><td class="c">${E.nightDate(night, ev.utcMs, S.tz)}${E.formatTzHM(ev.utcMs, S.tz, true)}</td><td class="r">${E.eventAzText(night, ev)}</td><td class="r">${ev.altitude_deg.toFixed(2)}°</td></tr>`
     ).join('') || '<tr><td colspan="4" class="txt">—</td></tr>';
 
-    // Terrain-masked effective rise/set banner when relief shifts sunrise/sunset/moonrise/moonset
+    // Terrain-masked effective rise/set banner for the active mission night
     const tBox = $('alm-terr-box');
     if (tBox) {
-      const line = E.reliefLine(a, S.tz, S.lang);
+      const line = E.reliefLine(night, S.tz, S.lang);
       if (line && ((S.horizonProfile && Math.max(...S.horizonProfile) > 0.2) || S.minHorizonDeg > 0.1)) {
         tBox.textContent = line;
         tBox.style.display = 'flex';
@@ -8650,8 +8691,8 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     }
 
     // Tactical NVG markers card (Dual Local / UTC time readout)
-    const mk = E.extractNvgMarkers(S.night);
-    $('alm-night').textContent = E.formatMissionNight(S.night, S.tz, S.lang);
+    const mk = E.extractNvgMarkers(night);
+    $('alm-night').textContent = E.formatMissionNight(night, S.tz, S.lang);
     const dated = ms => ms != null ? `${E.formatTzDM(ms, S.tz)} ${fmtDualTime(ms)}` : '—';
     const fmtM = ms => ms != null ? E.formatTzHM(ms, S.tz, false) : '—';
     const transAM = (mk.bmntMs != null && mk.sunriseMs != null) ? `${fmtM(mk.bmntMs)} → ${fmtM(mk.sunriseMs)}` : '—';
@@ -9511,6 +9552,12 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const refSub = `${fmtFt(r.origin.elev_m)} → ${fmtFt(r.destination.elev_m)}`;
     const viaTxt = (r.waypoints && r.waypoints.length) ? ` (${r.waypoints.length} WP${r.total_loiter_minutes > 0 ? ` · ${Math.round(r.total_loiter_minutes)}m hold` : ''})` : '';
 
+    const utcTzRef = E.resolveTz('UTC');
+    const ephemReliefBits = [[T('rt_orig').replace(/:\s*$/, ''), r.origin_almanac], [T('rt_dest').replace(/:\s*$/, ''), r.destination_almanac]]
+      .map(([role, alm]) => { const ln = alm ? E.reliefLine(alm, utcTzRef, S.lang) : ''; return ln ? `<div><strong>${C.esc(role)}</strong> · ${C.esc(ln)}</div>` : ''; })
+      .filter(Boolean).join('');
+    const ephemReliefHtml = ephemReliefBits ? `<div style="margin-top:3px;font-size:6.8pt;color:#0f766e">${ephemReliefBits}</div>` : '';
+
     const p1 = `<div class="a4-page">
       <div class="a4-hdr">
         <div><h1>${C.esc(T('brief_rt'))}</h1><div class="sub"><strong>${C.esc(origL)}</strong> &nbsp;→&nbsp; <strong>${C.esc(destL)}</strong>${C.esc(viaTxt)}</div></div>
@@ -9528,7 +9575,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
       <div class="a4-row2 r74-26">
         <div class="a4-box" style="margin-bottom:0">
           <div class="a4-box-title">${C.esc(T('brief_ephem'))} — ${C.esc(E.routeNightsLabel(r, S.lang))} (UTC)</div>
-          <table><thead><tr><th>WP</th><th class="c">BMNT</th><th class="c">GogOff</th><th class="c">${C.esc(T('sun'))} ↑</th><th class="c">${C.esc(T('sun'))} ↓</th><th class="c">GogOn</th><th class="c">EENT</th><th class="c">${C.esc(T('moon'))} ↑</th><th class="c">${C.esc(T('moon'))} ↓</th></tr></thead><tbody>${ephemRows}</tbody></table>
+          <table><thead><tr><th>WP</th><th class="c">BMNT</th><th class="c">GogOff</th><th class="c">${C.esc(T('sun'))} ↑</th><th class="c">${C.esc(T('sun'))} ↓</th><th class="c">GogOn</th><th class="c">EENT</th><th class="c">${C.esc(T('moon'))} ↑</th><th class="c">${C.esc(T('moon'))} ↓</th></tr></thead><tbody>${ephemRows}</tbody></table>${ephemReliefHtml}
         </div>
         <div class="a4-box" style="margin-bottom:0;display:flex;align-items:center;justify-content:space-between;gap:8px">
           <div>
@@ -9585,14 +9632,39 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     const hzBit = (mat.haze_tau || 0) > 0.05 ? ` · ${T('brief_haze')}: ${E.hazeShortTag(mat.haze_tau, S.lang)}` : '';
     const MON_P = { 'DÍA': ['#fde047','#1e1b08'], CREP: ['#38bdf8','#082f49'], N1: ['#34d399','#052e16'], N2: ['#0ea5e9','#082f49'], N3: ['#818cf8','#1e1b4b'], N4: ['#fbbf24','#1c1203'], N5: ['#f87171','#450a0a'] };
     const wdArr = (I && I.WEEKDAYS && I.WEEKDAYS[S.lang]) || ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
-    const rows = mat.days.map((dRow, idx) => {
-      const wdLbl = wdArr[(dRow.weekday_idx + 1) % 7] || dRow.weekday_es;
-      let gogCell = '';
-      if (nightOnly) {
-        const mkD = E.extractNvgMarkers(E.computeDailyAlmanac(obs, mat.year, mat.month, dRow.day, S.tz));
-        gogCell = `<td class="c" style="font-size:6.5pt">${mkD.goggleOnMs ? E.formatTzHM(mkD.goggleOnMs, S.tz) : '—'}/${mkD.goggleOffMs ? E.formatTzHM(mkD.goggleOffMs, S.tz) : '—'}</td>`;
+    // Precompute next month day 1 for seamless overnight 00-07h and D+1 morning Goggle-Off
+    let spillDay = null, dayMarkers = null;
+    if (nightOnly && mat.days.length) {
+      const last = mat.days[mat.days.length - 1];
+      const [ny, nm, nd] = E.addCalendarDays(mat.year, mat.month, last.day, 1);
+      if (mat.next_day && mat.next_day.cells) {
+        spillDay = mat.next_day;
+      } else {
+        const spillCells = {};
+        const hp = mat.horizon_profile !== undefined ? mat.horizon_profile : S.horizonProfile;
+        const mh = mat.min_horizon_deg != null ? mat.min_horizon_deg : S.minHorizonDeg;
+        for (let h = 0; h < 8; h++) {
+          const utcMs = E.tzWallToUtcMs(ny, nm, nd, h, 30, 0, S.tz);
+          const st = E.computeInstant(obs, utcMs, { sky_condition: mat.sky_condition, haze_tau: mat.haze_tau || 0, horizon_profile: hp, min_horizon_deg: mh });
+          const nl = E.classifyNightLevel(st.illuminance.total_lux, spec.key);
+          const sGeo = st.sun.altitude_geometric_deg;
+          const code = sGeo >= -0.8333 ? 'DÍA' : ((sGeo >= -6.0 || nl.level === null) ? 'CREP' : nl.code);
+          spillCells[h] = { hour: h, code, is_dark: st.illuminance.total_lux < mat.threshold_lux };
+        }
+        spillDay = { cells: spillCells };
       }
-      const nextD = mat.days[idx + 1] || null;
+      dayMarkers = mat.days.map(dr => E.extractNvgMarkers(E.computeDailyAlmanac(obs, mat.year, mat.month, dr.day, S.tz)));
+      dayMarkers.push(E.extractNvgMarkers(E.computeDailyAlmanac(obs, ny, nm, nd, S.tz)));
+    }
+    const rows = mat.days.map((dRow, idx) => {
+      const wdLbl = wdArr[dRow.weekday_idx] || dRow.weekday_es;
+      let gogCell = '';
+      if (nightOnly && dayMarkers) {
+        const gOn = dayMarkers[idx].goggleOnMs ? E.formatTzHM(dayMarkers[idx].goggleOnMs, S.tz) : '—';
+        const gOff = dayMarkers[idx + 1].goggleOffMs ? E.formatTzHM(dayMarkers[idx + 1].goggleOffMs, S.tz) : '—';
+        gogCell = `<td class="c" style="font-size:6.5pt">${gOn}/${gOff}</td>`;
+      }
+      const nextD = mat.days[idx + 1] || spillDay;
       const tds = hours.map(h => {
         const c = (nightOnly && h < 12) ? (nextD ? nextD.cells[h] : null) : dRow.cells[h];
         if (!c) return '<td class="c">—</td>';
@@ -10077,7 +10149,6 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
     $('in-tz').addEventListener('change', () => {
       if ($('in-tz').value !== 'UTC') S.prevLocalTz = $('in-tz').value;
       syncUtcToggleButton();
-      applyAerodromeRunways(loc, true);
       calculatePoint(false);
     });
 
@@ -10561,7 +10632,7 @@ body.red-mode .wn-cur-pill { color: #f87171 !important; border-color: #dc2626 !i
   } else if (hTab === 'print-route') {
     $('print-root').innerHTML = buildRouteBriefingPages();
   } else if (hTab === 'print-month') {
-    renderMonthlyCalendar(false);
+    renderMonthlyTab(false);
     $('print-root').innerHTML = buildMonthlyBriefingPage();
   } else if (hTab === 'red') {
     applyRedMode(true, false);
